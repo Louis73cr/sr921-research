@@ -1,0 +1,323 @@
+# SR921 — pilotage chauffage PAC depuis HA (Zone 2 off/auto, loi d'eau conservee).
+# A copier dans <config>/packages/ (configuration.yaml: homeassistant: packages: !include_dir_named packages)
+#
+# Pre-requis : renommer l'entite du pont "Mode chauffage" en  select.sr921_mode_chauffage
+#   (Parametres > Entites > Mode chauffage > ID d'entite).
+# Pieces = celles de la carte planning (dashboard planning-chauffage), sauf celles hors PAC (Louis, SdB bas,
+#   chambre ami, vestibule, atelier) ; la consigne de chaque
+#   vanne vient du planning (scheduler), la temperature est celle mesuree par la vanne.
+#   Ecart d'une piece = moyenne (consigne - temperature) de ses vannes.
+# Position reelle : sensor.<vanne>_position si present, sinon hvac_action == heating.
+# Marche = mode "day" (consigne manuelle Zone 2, loi d'eau conservee, programme interne ignore).
+#
+# Pilotage manuel : passer par input_select.pac_mode_ha.
+# Point 3 (bloquer l'appli MiGo Link) : switch "Bloquer ecritures appli MiGo Link" du pont
+#   (shim firmware/blockapp dans vg-binding_tli), pas d'automatisation ici.
+
+input_boolean:
+  pac_auto_chauffage:
+    name: PAC chauffage automatique
+    icon: mdi:radiator
+
+input_select:
+  pac_mode_ha:
+    name: PAC mode voulu par HA
+    options: ["off", "day"]
+    icon: mdi:heat-pump
+
+input_number:
+  pac_seuil_securite_dt:
+    name: PAC seuil sécurité ΔT
+    min: 1
+    max: 5
+    step: 0.5
+    initial: 2.5
+    unit_of_measurement: K
+    mode: box
+  pac_hyst_on:
+    name: PAC ecart marche (K sous consigne)
+    min: 0.1
+    max: 4
+    step: 0.5
+    initial: 1
+    unit_of_measurement: K
+  pac_hyst_off:
+    name: PAC ecart arret (K au-dessus consigne)
+    min: 0
+    max: 2
+    step: 0.1
+    initial: 0
+    unit_of_measurement: K
+  pac_min_vannes:
+    name: PAC vannes ouvertes minimum
+    min: 1
+    max: 6
+    step: 1
+    initial: 2
+
+timer:
+  pac_boost:
+    name: PAC boost
+    duration: "03:00:00"
+    restore: true
+    icon: mdi:rocket-launch
+
+script:
+  # Boost : PAC en marche 3 h sans arret automatique ; 2e appui = annulation.
+  pac_boost:
+    alias: PAC boost 3 h
+    icon: mdi:rocket-launch
+    mode: single
+    sequence:
+      - if:
+          - condition: state
+            entity_id: timer.pac_boost
+            state: active
+        then:
+          - action: timer.cancel
+            target: {entity_id: timer.pac_boost}
+        else:
+          - action: timer.start
+            target: {entity_id: timer.pac_boost}
+          - action: input_select.select_option
+            target: {entity_id: input_select.pac_mode_ha}
+            data: {option: day}
+
+template:
+  - sensor:
+      # max sur les pieces de (consigne moyenne - temperature moyenne) ; > 0 = piece sous consigne
+      - name: PAC ecart max pieces
+        unique_id: pac_ecart_max_pieces
+        unit_of_measurement: K
+        state: >
+          {% set rooms = {"Salon": ["radiateur_salon_aquarium", "radiateur_salon_cote_cuisine", "radiateur_salon_cote_sdb", "radiateur_salon_fenetre_ext"], "Parents": ["radiateur_parent_fenetre", "radiateur_parent_velux"], "Baptiste": ["radiateur_baptiste"], "Eleonore": ["radiateur_eleonore"], "Clotilde": ["radiateur_clotilde"], "SdB haut": ["radiateur_sdb_up"], "Entree": ["radiateur_entre"]} %}
+          {% set m = namespace(v=none, room='') %}
+          {% for room, ents in rooms.items() %}
+            {% set n = namespace(s=0, k=0) %}
+            {% for o in ents %}
+              {% set s = states.climate[o] %}
+              {% if s and s.state not in ['unavailable', 'unknown', 'off'] %}
+                {% set c = s.attributes.current_temperature %}{% set t = s.attributes.temperature %}
+                {% if c is number and t is number %}{% set n.s = n.s + t - c %}{% set n.k = n.k + 1 %}{% endif %}
+              {% endif %}
+            {% endfor %}
+            {% if n.k > 0 and (m.v is none or n.s / n.k > m.v) %}{% set m.v = n.s / n.k %}{% endif %}
+          {% endfor %}
+          {{ m.v | round(2) if m.v is not none else none }}
+
+      - name: PAC vannes ouvertes
+        unique_id: pac_vannes_ouvertes
+        state: >
+          {% set ents = ["radiateur_salon_aquarium", "radiateur_salon_cote_cuisine", "radiateur_salon_cote_sdb", "radiateur_salon_fenetre_ext", "radiateur_parent_fenetre", "radiateur_parent_velux", "radiateur_baptiste", "radiateur_eleonore", "radiateur_clotilde", "radiateur_sdb_up", "radiateur_entre"] %}
+          {% set ns = namespace(n=0) %}
+          {% for o in ents %}
+            {% set s = states.climate[o] %}
+            {% if s and s.state not in ['unavailable', 'unknown', 'off'] %}
+              {% set p = states('sensor.' ~ o ~ '_position') %}
+              {% if s.attributes.hvac_action == 'heating' %}  {# position figee a 25 % sur certaines tetes : on se fie a l'etat de la tete #}
+                {% set ns.n = ns.n + 1 %}
+              {% endif %}
+            {% endif %}
+          {% endfor %}
+          {{ ns.n }}
+
+automation:
+  # Point 2 : pieces prioritaires (Parents x2, SdB haut) : une seule en retard suffit. Marche si >= pac_min_vannes radiateurs en chauffe (hvac_action heating) ET >= pac_hyst_on K sous consigne.
+  - id: pac_marche
+    alias: PAC - marche chauffage
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: [sensor.pac_ecart_max_pieces, sensor.pac_vannes_ouvertes]
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.pac_auto_chauffage
+        state: "on"
+      - condition: state
+        entity_id: input_select.pac_mode_ha
+        state: "off"
+        for: {minutes: 10} # anti court-cycle : arret minimum
+      - condition: template
+        value_template: >
+          {% set prio = ['radiateur_parent_fenetre', 'radiateur_parent_velux', 'radiateur_sdb_up'] %}{% set ns = namespace(n=0, p=0) %}{% for o in ["radiateur_salon_aquarium", "radiateur_salon_cote_cuisine", "radiateur_salon_cote_sdb", "radiateur_salon_fenetre_ext", "radiateur_parent_fenetre", "radiateur_parent_velux", "radiateur_baptiste", "radiateur_eleonore", "radiateur_clotilde", "radiateur_sdb_up", "radiateur_entre"] %}{% set s = states.climate[o] %}{% if s and s.state not in ['unavailable','unknown','off'] and s.attributes.temperature is number and s.attributes.current_temperature is number and 5 <= s.attributes.current_temperature <= 35 and 5 <= s.attributes.temperature <= 30 and (s.attributes.temperature - s.attributes.current_temperature) | abs <= 8 and as_timestamp(states(device_entities(device_id('climate.' ~ o)) | select('match', 'sensor\\..*_last_seen(_[0-9]+)?$') | first | default('none')), now().timestamp()) > now().timestamp() - 5 * 3600 and s.attributes.temperature - s.attributes.current_temperature >= states('input_number.pac_hyst_on') | float(1) and s.attributes.hvac_action == 'heating' %}{% set ns.n = ns.n + 1 %}{% if o in prio %}{% set ns.p = ns.p + 1 %}{% endif %}{% endif %}{% endfor %}{{ ns.n >= states('input_number.pac_min_vannes') | int(2) or ns.p >= 1 }}
+    actions:
+      - action: input_select.select_option
+        target: {entity_id: input_select.pac_mode_ha}
+        data: {option: "day"}
+
+  # Point 2 : arret quand toutes les pieces sont a consigne + hysteresis.
+  - id: pac_arret
+    alias: PAC - arret chauffage (pieces satisfaites)
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: sensor.pac_ecart_max_pieces
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.pac_auto_chauffage
+        state: "on"
+      - condition: state
+        entity_id: input_select.pac_mode_ha
+        state: "day"
+        for: {minutes: 20} # anti court-cycle : marche minimum
+      # Robuste : >= 8 tetes sur 11 doivent repondre (un rechargement MQTT les rend indisponibles quelques secondes -> faux arret).
+      # Tete fiable = vrai message Zigbee < 5 h (heartbeat Tuya ~4 h) et valeurs plausibles (5-35 / 5-30 / ecart <= 8).
+      # Arret = inverse de la marche : moins de pac_min_vannes radiateurs en chauffe ET >= pac_hyst_on K sous consigne.
+      # (Avant : toutes les pieces satisfaites -> une seule piece bloquee gardait la PAC en marche toute la nuit.)
+      - condition: template
+        value_template: >
+          {% set prio = ['radiateur_parent_fenetre', 'radiateur_parent_velux', 'radiateur_sdb_up'] %}{% set ns = namespace(n=0, k=0, p=0) %}{% for o in ["radiateur_salon_aquarium", "radiateur_salon_cote_cuisine", "radiateur_salon_cote_sdb", "radiateur_salon_fenetre_ext", "radiateur_parent_fenetre", "radiateur_parent_velux", "radiateur_baptiste", "radiateur_eleonore", "radiateur_clotilde", "radiateur_sdb_up", "radiateur_entre"] %}{% set s = states.climate[o] %}{% if s and s.state not in ['unavailable','unknown','off'] and s.attributes.temperature is number and s.attributes.current_temperature is number and 5 <= s.attributes.current_temperature <= 35 and 5 <= s.attributes.temperature <= 30 and (s.attributes.temperature - s.attributes.current_temperature) | abs <= 8 and as_timestamp(states(device_entities(device_id('climate.' ~ o)) | select('match', 'sensor\\..*_last_seen(_[0-9]+)?$') | first | default('none')), now().timestamp()) > now().timestamp() - 5 * 3600 %}{% set ns.k = ns.k + 1 %}{% endif %}{% if s and s.state not in ['unavailable','unknown','off'] and s.attributes.temperature is number and s.attributes.current_temperature is number and 5 <= s.attributes.current_temperature <= 35 and 5 <= s.attributes.temperature <= 30 and (s.attributes.temperature - s.attributes.current_temperature) | abs <= 8 and as_timestamp(states(device_entities(device_id('climate.' ~ o)) | select('match', 'sensor\\..*_last_seen(_[0-9]+)?$') | first | default('none')), now().timestamp()) > now().timestamp() - 5 * 3600 and s.attributes.temperature - s.attributes.current_temperature >= states('input_number.pac_hyst_on') | float(1) and s.attributes.hvac_action == 'heating' %}{% set ns.n = ns.n + 1 %}{% if o in prio %}{% set ns.p = ns.p + 1 %}{% endif %}{% endif %}{% endfor %}{{ ns.k >= 8 and ns.n < states('input_number.pac_min_vannes') | int(2) and ns.p == 0 }}
+      - condition: not # pas d'arret dans les 30 min avant une plage ECS (sinon resistance)
+        conditions:
+          - condition: template
+            value_template: >
+              {% set j = ['lun','mar','mer','jeu','ven','sam','dim'][now().weekday()] %}{% set nowm = now().hour * 60 + now().minute %}{% set ns2 = namespace(soon=false) %}{% for sl in state_attr('sensor.saunier_duval_civry_planning_ecs', j) or [] %}{% set st = sl.split('-')[0].split(':') %}{% set d = (st[0] | int) * 60 + (st[1] | int) - nowm %}{% if 0 < d <= 30 %}{% set ns2.soon = true %}{% endif %}{% endfor %}{{ ns2.soon }}
+      - condition: not # pas d'arret pendant le boost
+        conditions:
+          - condition: state
+            entity_id: timer.pac_boost
+            state: active
+    actions:
+      - action: input_select.select_option
+        target: {entity_id: input_select.pac_mode_ha}
+        data: {option: "off"}
+
+  # Point 2 securite : plus assez de vannes ouvertes -> arret, sans attendre la marche minimum.
+  - id: pac_securite_vannes
+    alias: PAC - securite vannes fermees
+    mode: single
+    triggers:
+      - trigger: template
+        value_template: >
+          {{ states('sensor.pac_vannes_ouvertes') | int(0) < states('input_number.pac_min_vannes') | int(2) }}
+        for: {minutes: 5}
+    conditions:
+      - condition: state
+        entity_id: input_boolean.pac_auto_chauffage
+        state: "on"
+      - condition: state
+        entity_id: input_select.pac_mode_ha
+        state: "day"
+      - condition: not # pas d'arret pendant le boost
+        conditions:
+          - condition: state
+            entity_id: timer.pac_boost
+            state: active
+    actions:
+      - action: input_select.select_option
+        target: {entity_id: input_select.pac_mode_ha}
+        data: {option: "off"}
+      - action: logbook.log
+        data:
+          name: PAC
+          message: "arret securite : moins de {{ states('input_number.pac_min_vannes') | int }} vannes ouvertes"
+
+  # Securite independante des tetes : compresseur en marche mais l'eau revient presque
+  # aussi chaude qu'elle part -> la chaleur ne passe plus (vannes fermees). Mesure 4-5/12/2026 :
+  # ΔT mini 3,9 K au plus bas regime, 2,3 K compresseur arrete. Degivrage (ΔT<0) exclu.
+  - id: pac_securite_delta_t
+    alias: PAC - securite delta T depart/retour
+    mode: single
+    triggers:
+      - trigger: template
+        value_template: >
+          {{ states('sensor.saunier_duval_civry_vitesse_compresseur')|float(0) > 5 and has_value('sensor.saunier_duval_civry_temperature_depart_pac') and has_value('sensor.saunier_duval_civry_temperature_retour_pac')
+             and 0 <= ((states('sensor.saunier_duval_civry_temperature_depart_pac')|float(0)) - (states('sensor.saunier_duval_civry_temperature_retour_pac')|float(0))) < states('input_number.pac_seuil_securite_dt')|float(2.5) }}
+        for: {minutes: 20}
+    conditions:
+      - condition: state
+        entity_id: input_boolean.pac_auto_chauffage
+        state: "on"
+      - condition: state
+        entity_id: select.sr921_mode_chauffage  # etat reel de la PAC, pas celui voulu par HA
+        state: "day"
+      - condition: not
+        conditions:
+          - condition: state
+            entity_id: timer.pac_boost
+            state: active
+    actions:
+      - action: input_select.select_option
+        target: {entity_id: input_select.pac_mode_ha}
+        data: {option: "off"}
+      - action: select.select_option
+        target: {entity_id: select.sr921_mode_chauffage}
+        data: {option: "off"}
+      - action: logbook.log
+        data:
+          name: PAC
+          message: "arret securite ΔT : depart {{ states('sensor.saunier_duval_civry_temperature_depart_pac') }} / retour {{ states('sensor.saunier_duval_civry_temperature_retour_pac') }} °C pendant 20 min"
+      - action: notify.mobile_app_telephone  # nom reel du telephone dans HA
+        data:
+          title: PAC arrêtée (sécurité ΔT)
+          message: "ΔT départ-retour < {{ states('input_number.pac_seuil_securite_dt') }} K pendant 20 min : la chaleur ne passait plus dans les radiateurs."
+
+  # Resistance d'appoint : interdite sauf anti-legionelle et PAC qui ne suit pas (pas sur le COP : resistance = COP 1).
+  - id: pac_resistance_appoint
+    alias: PAC - resistance appoint (legionelle + PAC ne suit pas)
+    description: 'Resistance interdite par defaut. ECS : autorisee pendant l''anti-legionelle (de 10 min avant a 2h30 apres l''heure). Chauffage : autorisee si une piece reste >= 2 K sous consigne pendant
+      1 h (la PAC ne suit pas), retiree quand l''ecart repasse < 0,5 K 15 min. Le VRC720 ne l''allume en chauffage que sous le point de bivalence (0 °C ext).'
+    triggers:
+    - trigger: template
+      value_template: '{{ states(''sensor.pac_ecart_max_pieces'')|float(0) >= 2 }}'
+      for:
+        minutes: 60
+      id: retard
+    - trigger: template
+      value_template: '{{ states(''sensor.pac_ecart_max_pieces'')|float(0) < 0.5 }}'
+      for:
+        minutes: 15
+      id: ok
+    - trigger: time_pattern
+      minutes: /5
+      id: tick
+    conditions:
+    - condition: state
+      entity_id: input_boolean.pac_auto_chauffage
+      state: 'on'
+    - condition: template
+      value_template: '{{ has_value(''select.saunier_duval_civry_resistance_appoint_autorisee_pour'') }}'
+    actions:
+    - variables:
+        cur: '{{ states(''select.saunier_duval_civry_resistance_appoint_autorisee_pour'') }}'
+        heat: '{% if trigger.id == ''retard'' %}{{ true }}{% elif trigger.id == ''ok'' %}{{ false }}{% else %}{{ cur in [''chauffage'',''chauffage_et_ecs''] }}{% endif %}'
+        ecs: '{% set d = states(''select.saunier_duval_civry_anti_legionelle_jour'') %}{% set jours = [''lun'',''mar'',''mer'',''jeu'',''ven'',''sam'',''dim''] %}{% set h = states(''number.saunier_duval_civry_anti_legionelle_heure'')|int(14)
+          %}{% set m = now().hour*60 + now().minute %}{{ (d == ''tous_les_jours'' or (d in jours and jours.index(d) == now().weekday())) and h*60 - 10 <= m < h*60 + 150 }}'
+        want: '{{ [''interdit'',''chauffage'',''ecs'',''chauffage_et_ecs''][(1 if heat else 0) + (2 if ecs else 0)] }}'
+    - condition: template
+      value_template: '{{ want != cur }}'
+    - action: select.select_option
+      target:
+        entity_id: select.saunier_duval_civry_resistance_appoint_autorisee_pour
+      data:
+        option: '{{ want }}'
+    - action: logbook.log
+      data:
+        name: PAC
+        message: 'resistance d''appoint : {{ cur }} -> {{ want }} ({{ trigger.id }}, ecart max {{ states(''sensor.pac_ecart_max_pieces'') }} K)'
+    mode: queued
+
+  # Mode voulu par HA -> envoye a la PAC via le pont.
+  - id: pac_envoi_mode
+    alias: PAC - envoi du mode a la PAC
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: input_select.pac_mode_ha
+      # Renvoi si la PAC n'a pas applique (ecriture eBUS perdue, ex. PAC redemarree le 06/12 20h30).
+      - trigger: template
+        value_template: "{{ has_value('select.sr921_mode_chauffage') and states('select.sr921_mode_chauffage') != states('input_select.pac_mode_ha') }}"
+        for: {minutes: 2}
+      - trigger: time_pattern
+        minutes: "/10"
+    conditions:
+      - condition: template
+        value_template: "{{ states('select.sr921_mode_chauffage') != states('input_select.pac_mode_ha') }}"
+    actions:
+      - action: select.select_option
+        target: {entity_id: select.sr921_mode_chauffage}
+        data: {option: "{{ states('input_select.pac_mode_ha') }}"}

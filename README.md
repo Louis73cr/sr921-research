@@ -67,5 +67,17 @@ for rollback) and implementation notes.
 
 ## License
 
-Original code and docs: MIT (see [LICENSE](LICENSE)). Vaillant/Saunier Duval are
+Copyright (c) 2026 **Louis73cr** ([github.com/Louis73cr/sr921-research](https://github.com/Louis73cr/sr921-research)).
+
+Original code and documentation (`bridge/`, `firmware/`, `tools/`, `ha/`, `docs/*.md`) are
+licensed under **Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)**
+(see [LICENSE](LICENSE)):
+
+- **Non-commercial only**: no commercial use is permitted without prior permission.
+- **Attribution required**: if you reuse, adapt, or modify this work, you must credit
+  **Louis73cr**, link to this repository/license, and indicate any changes made.
+
+Third-party files remain under their own licenses: `docs/ebusd/*.tsp` are from
+[john30/ebusd-configuration](https://github.com/john30/ebusd-configuration) (GPL-3.0),
+and `firmware/_musl/dropbearkey` is built from Dropbear (MIT). Vaillant/Saunier Duval are
 trademarks of their owners; this project is not affiliated with or endorsed by them.

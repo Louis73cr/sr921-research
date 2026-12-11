@@ -1,9 +1,9 @@
-# Roadmap — persistent add-on (cloud-safe)
+# Roadmap & Implementation — persistent add-on (cloud-safe)
 
-Design goal: add our features **without modifying the Vaillant rootfs**, so a Vaillant
-OTA can never leave the gateway worse than stock. If our layer ever fails, the box must
-still boot the Vaillant stack and keep the cloud. Constraint set by the owner:
-**never lose the Vaillant cloud; default state must be restorable.**
+Design goal: add our features **without touching the stock rootfs slot (`p7`)**, so we can
+always roll back to factory firmware, and keep the Vaillant cloud + app working alongside
+Home Assistant. Constraint set by the owner: **never lose the Vaillant cloud; default
+state must be restorable.**
 
 ## Proven: custom kernel+initramfs boots, SSH works (RAM-only)
 
@@ -16,61 +16,63 @@ FIT needs no signature, and our toolchain targets the right ABI. See
 Lessons: busybox/dropbear must be **ARMv7** (not the amd64 build host); this busybox has
 `ifconfig` but no `ip`; `/init` parses the IP from the kernel cmdline in pure shell.
 
-## Persistence approach: init-wrapper + bind-mounts (NOT overlayfs)
+## Implemented persistence: modified rootfs on inactive slot `p6`
 
-Recon finding: **the Vaillant kernel has no overlayfs** (not built-in, no `overlay.ko`).
-So we persist via `mount --bind` (confirmed working) instead:
+Recon finding: **the Vaillant kernel has no overlayfs** (not built-in, no `overlay.ko`),
+while `mount --bind` works. Rather than injecting an `init=` wrapper via U-Boot `optargs`,
+we opted for building a modified squashfs for the **inactive A/B slot (`p6`)** while
+keeping the stock slot (`p7`) completely untouched for instant rollback
+(`fw_setenv mender_boot_part 7` + `mender_boot_part_hex 7`).
 
-- Keep our files (dropbear, host/authorized keys, our `.service` units, status reporter)
-  on a writable partition the stock rootfs doesn't use (p5/p8, f2fs).
-- A small `init=` wrapper, injected via the **U-Boot `optargs` env** (one reversible env
-  write; full `printenv` is backed up), runs before systemd: it bind-mounts our unit
-  files into the systemd `.wants` dirs on the read-only squashfs, bind-mounts `/dev/null`
-  over `mender-client.service` to **block OTA on this boot only**, then execs the real
-  `/lib/systemd/systemd`.
-- The Vaillant stack starts normally; cloud + app unaffected. Stock slot (p7) is never
-  edited → instant rollback by clearing the env var. If a future OTA changes U-Boot and
-  drops `optargs`, the box simply boots stock (cloud kept, our layer gone until re-added).
+See `firmware/build_rootfs_p6.sh` and `firmware/build_dropbear_musl.sh`. Key bring-up lessons:
 
-### Trade-offs vs. Option A (block OTA outright)
+1. **Static musl dropbear**: a glibc-static dropbear authenticates but fails `exec` after
+   login with a signal; building against `arm-linux-musleabihf` (`STATIC=1`, pubkey-only)
+   solves it.
+2. **`/etc/nsswitch.conf`**: static dropbear cannot `dlopen` NSS modules (`compat`/`systemd`),
+   so `files` must come first for `getpwnam(root)`.
+3. **Neutralize OTA without breaking target isolation**: masking `mender-client.service`
+   to `/dev/null` breaks `vg-vr920*.target` (which `Requires` it). Instead, a systemd
+   drop-in replaces `ExecStart` with an inert `sleep` loop on `p6` only.
+4. **Systemd ordering**: add-on units use `After=basic.target` (depending on `vg-*` targets
+   causes an ordering cycle because those targets require `multi-user.target`).
+5. **`/var` hooks**: everything that evolves (`sr921-bridge`, `blockapp` env, `boot.sh`)
+   lives on writable `/var` (`p8`) and is updated over SSH without reflashing `p6`.
 
-- **A** = disable `mender-client`, install our rootfs. Simple, but no more Vaillant
-  updates → cloud may eventually reject an old version. Rejected as default.
-- **B** = survives OTA, keeps updates. More work; needs a one-time write to the U-Boot
-  env and to p1. Backup covers everything. **Chosen.**
+> Residual risk, documented honestly: the physical **parallel eBUS adapter** on the green
+> 2-pin terminal remains the truly vendor-independent fallback if a future stock update on
+> `p7` ever changed things.
 
-> Residual risk, documented honestly: Vaillant *controls and can force* OTAs. A future
-> OTA could ship a new U-Boot that drops our env hook, or even blow the HAB fuses to
-> close secure boot. Cloud would keep working; our access would not. The only truly
-> vendor-independent control path remains a **parallel eBUS adapter** on the green
-> terminal — keep that as the reliable option.
+## Implemented features
 
-## Requested features
+1. **SSH (dropbear, pubkey-only)** (`sr921-sshd.service`) — maintenance over LAN.
+2. **OTA blocked on `p6` only** (`mender-client.service.d/override.conf`), `p7` untouched.
+3. **Direct eBUS → Home Assistant bridge** (`bridge/`):
+   - Standalone static-musl Rust binary (zero external crate dependencies) running on the
+     gateway, eliminating the need for an external eBUS adapter or `ebusd` add-on.
+   - Passive `busctl monitor` sniff + native minimal D-Bus client (`bridge/src/dbus.rs`)
+     registered on `de.vaillant.ebus_router` (`subscribe(241)`).
+   - Active polling of `0x08` HMU (`b509` RunData temperatures/pressure/speeds, `b51a`
+     COP/power/compressor hours & starts, `b516` lifetime environmental & electric energy),
+     `0x76` indoor unit backup heater energy (`b516`), and `0x15` VRC720 (`b524` registers +
+     `b555` DHW schedule).
+   - MQTT Discovery + writable controls: Zone 2 heat mode (`off`/`auto`/`day`/`night`),
+     DHW setpoint & `b555` weekly schedule, HC1 heating curve / min-max flow / summer limit,
+     bivalence points, room temp modulation, anti-legionella day/hour, backup heater mode,
+     one-shot DHW charge, and app-write blocker toggle.
+4. **MiGo Link app-write blocker** (`firmware/blockapp/`):
+   - `LD_PRELOAD` shim loaded by `vg-binding_tli` when `/var/sr921/binding_tli.env` is
+     present and `/var/sr921-block-app` exists. Redirects `b524`/`b555` writes from the app
+     to a nonexistent D-Bus method while keeping reads and clock sync (`0x34`/`0x35`) intact.
+5. **Home Assistant integration** (`ha/`):
+   - `ha/packages/sr921_chauffage.yaml`: demand-driven heating control (keeps the weather
+     curve), open-valve and ΔT supply/return safety guards, anti-short-cycle timers, boost
+     timer, and backup heater automation.
+   - `ha/www/`: Lovelace cards (`ecs-planning-card.js`, `pac-cout-card.js`,
+     `radiateur-planning-card.js`).
 
-1. **SSH (dropbear)** with the owner's public key — maintenance without the serial jig.
-2. **Status entities in Home Assistant**, published over MQTT discovery:
-   - gateway **IP address**
-   - gateway **uptime** / "up since"
-   - reachability (online/offline)
-   These come from a small reporter on the gateway (or, until the overlay lands, a
-   HA-side `ping`/MQTT helper).
-3. **Block Vaillant OTA** on the modified slot only, while keeping the stock slot intact:
-   mask `mender-client.service` in the overlay (not deleted from the stock rootfs), so
-   removing the overlay restores stock OTA behaviour.
-4. **eBUS → HA bridge** (next phase): a D-Bus client on `de.vaillant.ebus_router` that
-   re-exposes the bus to **ebusd** (enhanced-protocol TCP, like a commercial adapter) →
-   ebusd decodes Vaillant/Saunier Duval → **MQTT discovery** → HA entities (flow temp,
-   outdoor temp, DHW, power, COP if available; setpoints/modes writable).
+## Identified hardware & specs
 
-## Build / test discipline
-
-- Everything is first **loaded over the network into RAM and tested** (as the recon was),
-  writing to eMMC only once a step is proven.
-- First write target is the **inactive rootfs slot (p6)** + U-Boot env to boot it; the
-  active Vaillant slot (p7) stays untouched for instant rollback.
-- Keep the private full-image backup current before any write.
-
-## Still needed from hardware
-
-- Exact **heat-pump model** and **controller (VRC 700?) version** — required for ebusd
-  decode files. (`binding_vrc700` strongly suggests a VRC 700-class controller.)
+- Heat pump: **Saunier Duval GeniaSet Mono** (`0x08` HMU + `0x76` indoor module)
+- Controller: **sensoCOMFORT VRC720** (`0x15`), decoded using community ebusd typespecs
+  saved under `docs/ebusd/` (`08.hmu.tsp`, `15.ctlv2.tsp`, `b516_inc.tsp`, `_templates.tsp`).

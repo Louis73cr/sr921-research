@@ -25,8 +25,10 @@ work on owned hardware.
 | Root shell via one-shot `init=/bin/sh` + in-RAM DTB patch | ✅ done |
 | System map (Yocto, partitions, services, eBUS router) | ✅ done — [docs/SYSTEM.md](docs/SYSTEM.md) |
 | Full eMMC backup (device-local, private) | ✅ done |
-| Persistent add-on: SSH + status entities + block OTA | ⏳ in progress — [docs/ROADMAP.md](docs/ROADMAP.md) |
-| eBUS → Home Assistant bridge | ⏳ planned |
+| Persistent add-on on inactive slot `p6` (SSH + OTA block + `/var` hooks) | ✅ done — [firmware/build_rootfs_p6.sh](firmware/build_rootfs_p6.sh) |
+| eBUS → Home Assistant bridge (Rust D-Bus + MQTT discovery + controls) | ✅ done — [bridge/](bridge/) |
+| Optional MiGo Link app-write blocker (`LD_PRELOAD` shim) | ✅ done — [firmware/blockapp/](firmware/blockapp/) |
+| Home Assistant heating package & Lovelace cards | ✅ done — [ha/](ha/) |
 
 ## Hardware at a glance
 
@@ -37,21 +39,31 @@ work on owned hardware.
 - Debug: **X10**, 3 gold pads on the board edge = UART1 console, 3.3 V, 115200 8N1
 - PCB: Diehl Controls, ref `0020261008`
 
-## Target architecture
+## Architecture
 
 ```
-PAC / controller ──eBUS──► SR921 gateway
-                             ├─ Vaillant stack (untouched) ──► Vaillant cloud + app
-                             └─ our bridge ──TCP──► Home Assistant (ebusd add-on) ──MQTT──► entities
+PAC / VRC720 ──eBUS──► SR921 gateway (ebus_router)
+                         ├─ Vaillant stack (cloud + app) ──► Vaillant cloud
+                         │    └─ optional blockapp.so shim (blocks app writes when enabled)
+                         └─ sr921-bridge (D-Bus client + passive sniff) ──MQTT──► Home Assistant
 ```
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the add-on design (overlay that survives
-OTA, cloud guaranteed).
+`sr921-bridge` is a zero-dependency static-musl Rust binary running directly on the
+gateway. It registers as a client on `de.vaillant.ebus_router` over D-Bus (no external
+eBUS adapter or `ebusd` add-on needed), decodes passive traffic and actively polled
+counters, and exposes sensors and controls to Home Assistant via MQTT Discovery while
+the Vaillant cloud stack stays online.
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) for the `p6` slot design (stock `p7` untouched
+for rollback) and implementation notes.
 
 ## Layout
 
-- `docs/` — findings: hardware, boot chain, system internals, roadmap
-- `tools/` — original scripts: serial driver, U-Boot console helper, one-shot root shell
+- `docs/` — findings: hardware, boot chain, system internals, implementation notes, and `docs/ebusd/` register specs
+- `tools/` — original scripts: serial driver, U-Boot console helper, YMODEM sender
+- `firmware/` — RAM-only SSH initramfs, static musl dropbear build, `p6` rootfs builder, and `blockapp/` shim
+- `bridge/` — static-musl Rust eBUS → MQTT bridge (`dbus.rs` client + passive `busctl` decoder)
+- `ha/` — Home Assistant package (`sr921_chauffage.yaml`) and Lovelace cards (`www/*.js`)
 
 ## License
 

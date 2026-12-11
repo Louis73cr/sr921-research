@@ -68,5 +68,50 @@ ExecStart=/bin/sh -c 'while :; do sleep 3600; done'
 Restart=always
 EOF
 
+# --- persistence hooks: the image only points at /var (p8, writable); everything that
+# changes (bridge binary, shim, scripts) is updated over SSH without reflashing. ---
+# All After=basic.target only (vg-* targets Require multi-user -> ordering cycle, see sshd).
+
+# eBUS->MQTT bridge (bridge/), binary + env on /var
+cat > "$R/etc/systemd/system/sr921-bridge.service" <<'EOF'
+[Unit]
+Description=SR921 add-on eBUS -> MQTT bridge
+After=basic.target
+ConditionPathExists=/var/sr921-bridge
+[Service]
+EnvironmentFile=-/var/sr921-bridge.env
+# ponytail: fixed wait for network/router at boot; the bridge goes log-only if MQTT is down at start
+ExecStartPre=/bin/sleep 60
+ExecStart=/bin/sh -c 'exec /var/sr921-bridge >/var/sr921-bridge.log 2>&1'
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sf ../sr921-bridge.service "$R/etc/systemd/system/multi-user.target.wants/sr921-bridge.service"
+
+# MiGo Link app-write block (firmware/blockapp): binding_tli reads LD_PRELOAD from /var.
+# Missing env file = stock behaviour. Rollback: rm /var/sr921/binding_tli.env + restart.
+install -d "$R/etc/systemd/system/vg-binding_tli.service.d"
+cat > "$R/etc/systemd/system/vg-binding_tli.service.d/sr921-blockapp.conf" <<'EOF'
+[Service]
+EnvironmentFile=-/var/sr921/binding_tli.env
+EOF
+
+# generic hook for future add-ons
+cat > "$R/etc/systemd/system/sr921-boot.service" <<'EOF'
+[Unit]
+Description=SR921 add-on boot hook (/var/sr921/boot.sh)
+After=basic.target
+ConditionPathExists=/var/sr921/boot.sh
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /var/sr921/boot.sh
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sf ../sr921-boot.service "$R/etc/systemd/system/multi-user.target.wants/sr921-boot.service"
+
 mksquashfs "$R" "$OUT" -comp gzip -b 131072 -noappend -no-progress >/dev/null
 echo "[rootfs] $(ls -l "$OUT" | awk '{print $5}') bytes -> $OUT"

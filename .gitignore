@@ -15,3 +15,5 @@ dropbear
 initramfs.cpio*
 firmware/_out/
 bridge/target/
+# private working notes (device data, never pushed)
+PRIVATE_NOTES.md
